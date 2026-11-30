@@ -100,3 +100,13 @@ docker run --rm -p 8080:8080 contraption-web
 ```
 
 Run the docker container (on port 8080)
+
+#### recording
+
+A recording can be started for a given number of seconds. It exports MP4 of the scene (name.mp4), objects specifications (name.objspec) and objects positions (name.datapos)
+
+A recording now also writes name.col next to the pose log. Each displayed frame appends one line for every contact point that is touching during that frame:
+
+frame time index_a index_b x y z nx ny nz penetration impulse
+
+index_a and index_b are the same object indexes as in .objspec. The normal points from the first object toward the second. A frame with no contacts adds no lines, so the frame numbers still line up with .datapos.

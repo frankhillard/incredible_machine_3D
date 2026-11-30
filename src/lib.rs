@@ -62,7 +62,7 @@ pub fn run() {
 #[cfg(test)]
 mod play_test {
     use super::*;
-    use crate::goal::GoalClock;
+    use crate::goal::{GoalClock, GoalZone};
     use crate::level::{self, Placement};
     use crate::parts::{ChainLink, Fixture, Part, PartKind, PlayerPart, RopeJoint};
     use crate::scene::Palette;
@@ -1127,6 +1127,155 @@ mod play_test {
             !dir.join("take.mp4").exists(),
             "the headless take should not open the video"
         );
+        assert!(
+            dir.join("take.col").is_file(),
+            "the take should write a collision log"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_recording_lists_the_ball_hitting_the_block() {
+        let mut app = test_app();
+        app.insert_resource(Scripted(vec![
+            Placement {
+                kind: PartKind::Block,
+                position: [0.0, 0.5, 0.25],
+                rotation_x: 0.0,
+                rotation_y: 0.0,
+                rotation_z: 0.0,
+                sticky: true,
+                ends: [[0.0; 3]; 2],
+            },
+            Placement {
+                kind: PartKind::Ball,
+                position: [0.0, 1.0, 0.25],
+                rotation_x: 0.0,
+                rotation_y: 0.0,
+                rotation_z: 0.0,
+                sticky: false,
+                ends: [[0.0; 3]; 2],
+            },
+        ]));
+        app.finish();
+        app.cleanup();
+        app.update();
+
+        let dir =
+            std::env::temp_dir().join(format!("contraption-record-col-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        super::record::record(app.world_mut(), &dir, "hit", 0.3);
+        for _ in 0..24 {
+            app.update();
+        }
+
+        let spec = std::fs::read_to_string(dir.join("hit.objspec")).expect("objspec");
+        let mut block = None;
+        let mut ball = None;
+        for line in spec.lines() {
+            let mut columns = line.split_whitespace();
+            let index = columns.next();
+            let kind = columns.next();
+            let role = columns.next();
+            if role == Some("player") && kind == Some("block") {
+                block = index.map(str::to_string);
+            }
+            if role == Some("player") && kind == Some("ball") {
+                ball = index.map(str::to_string);
+            }
+        }
+        let block = block.expect("objspec should list the block");
+        let ball = ball.expect("objspec should list the ball");
+        let contacts = std::fs::read_to_string(dir.join("hit.col")).expect("col");
+        let hit = contacts.lines().any(|line| {
+            let mut columns = line.split_whitespace();
+            let _frame = columns.next();
+            let _time = columns.next();
+            let first = columns.next();
+            let second = columns.next();
+            (first == Some(block.as_str()) && second == Some(ball.as_str()))
+                || (first == Some(ball.as_str()) && second == Some(block.as_str()))
+        });
+        assert!(
+            hit,
+            "col should list the ball touching the block:\n{contacts}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_recording_writes_the_goal_pose_and_the_win() {
+        let mut app = test_app();
+        app.insert_resource(Scripted(vec![Placement {
+            kind: PartKind::Ball,
+            position: [0.0, 4.0, 0.25],
+            rotation_x: 0.0,
+            rotation_y: 0.0,
+            rotation_z: 0.0,
+            sticky: true,
+            ends: [[0.0; 3]; 2],
+        }]));
+        app.finish();
+        app.cleanup();
+        app.update();
+
+        let center = {
+            let mut zones = app.world_mut().query::<(&Transform, &GoalZone)>();
+            zones.iter(app.world()).next().expect("goal").0.translation
+        };
+        {
+            let mut balls = app.world_mut().query::<(&Part, &mut Transform)>();
+            for (part, mut transform) in balls.iter_mut(app.world_mut()) {
+                if part.kind == PartKind::Ball {
+                    transform.translation = center;
+                }
+            }
+        }
+        app.world_mut().resource_mut::<GoalClock>().required = 0.05;
+
+        let dir =
+            std::env::temp_dir().join(format!("contraption-record-evt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        super::record::record(app.world_mut(), &dir, "goal", 0.4);
+        for _ in 0..30 {
+            app.update();
+        }
+
+        let spec = std::fs::read_to_string(dir.join("goal.objspec")).expect("objspec");
+        let mut goal = None;
+        let mut ball = None;
+        for line in spec.lines() {
+            let mut columns = line.split_whitespace();
+            let index = columns.next();
+            let kind = columns.next();
+            let role = columns.next();
+            if kind == Some("ball") && role == Some("goal") {
+                goal = index.map(str::to_string);
+            }
+            if kind == Some("ball") && role == Some("player") {
+                ball = index.map(str::to_string);
+            }
+        }
+        let goal = goal.expect("objspec should list the goal box");
+        let ball = ball.expect("objspec should list the ball");
+        let poses = std::fs::read_to_string(dir.join("goal.datapos")).expect("datapos");
+        let goal_pose = poses
+            .lines()
+            .any(|line| line.split_whitespace().nth(2) == Some(goal.as_str()));
+        assert!(goal_pose, "datapos should include the goal box:\n{poses}");
+        let events = std::fs::read_to_string(dir.join("goal.evt")).expect("evt");
+        let inside = events.lines().any(|line| {
+            let mut columns = line.split_whitespace();
+            let _frame = columns.next();
+            let _time = columns.next();
+            columns.next() == Some("inside") && columns.next() == Some(ball.as_str())
+        });
+        assert!(inside, "evt should say the ball is inside:\n{events}");
+        let wins = events
+            .lines()
+            .filter(|line| line.split_whitespace().nth(2) == Some("won"))
+            .count();
+        assert_eq!(wins, 1, "evt should record the win once:\n{events}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1,7 +1,9 @@
 //! Play the current level for a few seconds and write what it did.
 //!
 //! `.objspec` lists every part, rope link, and scenery collider once.
-//! `.datapos` gets one pose line per object per displayed frame.
+//! `.datapos` gets one pose line per object per displayed frame, including the goal box.
+//! `.col` gets one line per contact point for each of those frames.
+//! `.evt` records when the goal part counts as inside the box, and the frame the take is won.
 //! `.mp4` is those same frames, when `ffmpeg` is on the path.
 
 use std::io::Write;
@@ -15,7 +17,7 @@ use bevy::render::render_resource::TextureFormat;
 use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
 use bevy::window::{Monitor, PrimaryMonitor, PrimaryWindow};
 
-use crate::goal::GameState;
+use crate::goal::{point_in_obb, GameState, GoalClock, GoalZone};
 use crate::parts::{ChainLink, Ghost, Part, PartKind, PlayerPart};
 use crate::scene::Scenery;
 
@@ -34,6 +36,9 @@ pub struct Recording {
     fps: u32,
     objects: Vec<Entity>,
     datapos: std::fs::File,
+    col: std::fs::File,
+    evt: std::fs::File,
+    won_written: bool,
     video: Mutex<Video>,
 }
 
@@ -114,6 +119,8 @@ impl Encoder {
 impl Drop for Recording {
     fn drop(&mut self) {
         let _ = self.datapos.flush();
+        let _ = self.col.flush();
+        let _ = self.evt.flush();
         if let Ok(mut video) = self.video.lock() {
             let _ = std::mem::replace(&mut *video, Video::Skipped);
         }
@@ -135,8 +142,8 @@ pub fn split_record_path(path: &Path) -> Option<(PathBuf, String)> {
 
 /// Start a take in `folder` named `name`, and switch the machine to play.
 ///
-/// The pose log and the object spec are written even when ffmpeg is missing.
-/// A desktop build without a window still writes those two files and skips the video.
+/// The pose log, the collision log, and the object spec are written even when ffmpeg is missing.
+/// A desktop build without a window still writes those files and skips the video.
 pub fn record(world: &mut World, folder: &Path, name: &str, duration_secs: f32) {
     if cfg!(target_arch = "wasm32") {
         error!("Recording needs the desktop build.");
@@ -152,6 +159,8 @@ pub fn record(world: &mut World, folder: &Path, name: &str, duration_secs: f32) 
     }
     let spec_path = folder.join(format!("{name}.objspec"));
     let data_path = folder.join(format!("{name}.datapos"));
+    let col_path = folder.join(format!("{name}.col"));
+    let evt_path = folder.join(format!("{name}.evt"));
     let mut spec = String::new();
     for (index, object) in objects.iter().enumerate() {
         spec.push_str(&object.line(index));
@@ -165,6 +174,20 @@ pub fn record(world: &mut World, folder: &Path, name: &str, duration_secs: f32) 
         Ok(file) => file,
         Err(err) => {
             error!("could not write {}: {err}", data_path.display());
+            return;
+        }
+    };
+    let col = match std::fs::File::create(&col_path) {
+        Ok(file) => file,
+        Err(err) => {
+            error!("could not write {}: {err}", col_path.display());
+            return;
+        }
+    };
+    let evt = match std::fs::File::create(&evt_path) {
+        Ok(file) => file,
+        Err(err) => {
+            error!("could not write {}: {err}", evt_path.display());
             return;
         }
     };
@@ -183,6 +206,9 @@ pub fn record(world: &mut World, folder: &Path, name: &str, duration_secs: f32) 
         fps,
         objects: entities,
         datapos,
+        col,
+        evt,
+        won_written: false,
         video: Mutex::new(Video::Waiting),
     });
     world
@@ -299,6 +325,26 @@ fn catalog(world: &mut World) -> Vec<Catalogued> {
             sticky: 0,
         });
     }
+
+    let goal_kind = world.resource::<GoalClock>().kind;
+    let mut zones = world.query::<(Entity, &GoalZone)>();
+    let mut listed = Vec::new();
+    for (entity, zone) in zones.iter(world) {
+        listed.push((entity.index(), entity, zone.half_extents * 2.0));
+    }
+    listed.sort_by_key(|(index, _, _)| *index);
+    for (_, entity, size) in listed {
+        objects.push(Catalogued {
+            entity,
+            kind: kind_name(goal_kind),
+            role: "goal",
+            size,
+            friction: 0.0,
+            restitution: 0.0,
+            mass: 0.0,
+            sticky: 0,
+        });
+    }
     objects
 }
 
@@ -331,6 +377,16 @@ pub fn sample_recording(
     mut next: ResMut<NextState<GameState>>,
     time: Res<Time>,
     recording: Option<ResMut<Recording>>,
+    collisions: Collisions,
+    clock: Res<GoalClock>,
+    zones: Query<(&Transform, &GoalZone)>,
+    parts: Query<(
+        Entity,
+        &Part,
+        &Transform,
+        Option<&Position>,
+        Option<&LinearVelocity>,
+    )>,
     windows: Query<(), With<PrimaryWindow>>,
     transforms: Query<&Transform>,
 ) {
@@ -365,6 +421,16 @@ pub fn sample_recording(
             position.x, position.y, position.z, rotation.x, rotation.y, rotation.z, rotation.w
         );
     }
+    write_collisions(&mut recording, &collisions, frame, stamp);
+    write_events(
+        &mut recording,
+        state.as_ref(),
+        &clock,
+        &zones,
+        &parts,
+        frame,
+        stamp,
+    );
     recording.frame += 1;
     recording.elapsed += time.delta_secs();
 
@@ -385,6 +451,110 @@ pub fn sample_recording(
         if recording.pending == 0 {
             commands.remove_resource::<Recording>();
         }
+    }
+}
+
+/// One line per contact point that is touching on this frame.
+///
+/// `frame time index_a index_b x y z nx ny nz penetration impulse`
+///
+/// The indexes match `.objspec`. The normal points from object A toward object B.
+fn write_collisions(recording: &mut Recording, collisions: &Collisions, frame: u32, stamp: f32) {
+    let objects = recording.objects.clone();
+    let mut rows = Vec::new();
+    for pair in collisions.iter() {
+        let Some(index_a) = objects.iter().position(|entity| *entity == pair.collider1) else {
+            continue;
+        };
+        let Some(index_b) = objects.iter().position(|entity| *entity == pair.collider2) else {
+            continue;
+        };
+        let mut wrote_point = false;
+        for manifold in &pair.manifolds {
+            let normal = manifold.normal;
+            for point in &manifold.points {
+                wrote_point = true;
+                rows.push((
+                    index_a,
+                    index_b,
+                    point.point.x,
+                    point.point.y,
+                    point.point.z,
+                    normal.x,
+                    normal.y,
+                    normal.z,
+                    point.penetration,
+                    point.normal_impulse,
+                ));
+            }
+        }
+        if !wrote_point {
+            rows.push((index_a, index_b, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0));
+        }
+    }
+    rows.sort_by(|left, right| (left.0, left.1).cmp(&(right.0, right.1)));
+    for (index_a, index_b, x, y, z, nx, ny, nz, penetration, impulse) in rows {
+        let _ = writeln!(
+            recording.col,
+            "{frame} {stamp:.4} {index_a} {index_b} {x:.4} {y:.4} {z:.4} {nx:.5} {ny:.5} {nz:.5} {penetration:.4} {impulse:.4}"
+        );
+    }
+}
+
+/// `frame time inside index` while a goal part is inside the box and slow enough.
+/// `frame time won` once, on the first frame whose state is [`GameState::Won`].
+fn write_events(
+    recording: &mut Recording,
+    state: &State<GameState>,
+    clock: &GoalClock,
+    zones: &Query<(&Transform, &GoalZone)>,
+    parts: &Query<(
+        Entity,
+        &Part,
+        &Transform,
+        Option<&Position>,
+        Option<&LinearVelocity>,
+    )>,
+    frame: u32,
+    stamp: f32,
+) {
+    if let Some((zone_transform, zone)) = zones.iter().next() {
+        let mut inside = Vec::new();
+        for (entity, part, transform, position, velocity) in parts.iter() {
+            if part.kind != clock.kind {
+                continue;
+            }
+            let point = position
+                .map(|position| position.0)
+                .unwrap_or(transform.translation);
+            let speed = velocity.map(|velocity| velocity.length()).unwrap_or(0.0);
+            if speed > clock.max_speed
+                || !point_in_obb(
+                    point,
+                    zone_transform.translation,
+                    zone_transform.rotation,
+                    zone.half_extents,
+                )
+            {
+                continue;
+            }
+            let Some(index) = recording
+                .objects
+                .iter()
+                .position(|stored| *stored == entity)
+            else {
+                continue;
+            };
+            inside.push(index);
+        }
+        inside.sort_unstable();
+        for index in inside {
+            let _ = writeln!(recording.evt, "{frame} {stamp:.4} inside {index}");
+        }
+    }
+    if *state.get() == GameState::Won && !recording.won_written {
+        let _ = writeln!(recording.evt, "{frame} {stamp:.4} won");
+        recording.won_written = true;
     }
 }
 
@@ -471,6 +641,14 @@ mod tests {
         assert_eq!(
             folder.join(format!("{name}.mp4")),
             Path::new("/tmp/run1.mp4")
+        );
+        assert_eq!(
+            folder.join(format!("{name}.col")),
+            Path::new("/tmp/run1.col")
+        );
+        assert_eq!(
+            folder.join(format!("{name}.evt")),
+            Path::new("/tmp/run1.evt")
         );
     }
 }
